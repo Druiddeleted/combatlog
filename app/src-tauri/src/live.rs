@@ -39,6 +39,26 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// A forced commit shorter than this is a sliver of trailing events, not a
 /// fight; uploading it adds a junk sub-second "trash" entry to the report.
 const MIN_FORCED_FIGHT_MS: i64 = 1000;
+/// How long the log can go without a single new byte before an open hold (an
+/// unfinished encounter or keystone run) is released and force-committed. An
+/// abandoned key never gets a CHALLENGE_MODE_END — WoW writes the reset END
+/// only when the NEXT key starts — so an unbounded hold latches forever and the
+/// whole run sits uncommitted in the parser, invisible in the report (Ruby Life
+/// Pools +8, 2026-08-19).
+///
+/// Erring long is deliberate: releasing early chops a run that is still going,
+/// and WCL locks a chopped key as unfinished forever, while releasing late only
+/// delays the commit (the stop path force-commits regardless). Observed mid-key
+/// write lulls run ~2 min.
+const HOLD_MAX_IDLE: Duration = Duration::from_secs(600);
+/// How long the player can be outside the keystone's instance before the run is
+/// treated as abandoned. Leaving is NOT enough on its own — running out to swap
+/// a talent or an item and heading back in is normal, and the key stays live
+/// the whole time — so zoning out only starts this clock and zoning back in
+/// cancels it. Only useful because an abandoned key usually keeps producing log
+/// lines (the player carries on playing elsewhere), which keeps HOLD_MAX_IDLE
+/// from ever firing.
+const KEY_LEFT_GRACE: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -313,6 +333,10 @@ async fn tail_loop(
         journal,
     };
 
+    let key_start_re = Regex::new(r#"CHALLENGE_MODE_START,"[^"]*",(\d+)"#)
+        .expect("static regex");
+    let zone_re = Regex::new(r"ZONE_CHANGE,(\d+)").expect("static regex");
+
     let mut current_path: Option<PathBuf> = None;
     let mut offset: u64 = 0;
     let mut last_data = Instant::now();
@@ -334,11 +358,20 @@ async fn tail_loop(
     // same append-without-reclassify server behavior as raid demotions).
     // Hold like an open encounter; the run commits whole at its END.
     let mut key_open = false;
+    // Instance id from the open key's CHALLENGE_MODE_START, so a ZONE_CHANGE
+    // out of the dungeon can be told from the one on zone-in.
+    let mut key_zone: Option<i64> = None;
+    // When the player left the open key's instance, if they are still out.
+    // Cleared the moment they zone back in.
+    let mut key_left_at: Option<Instant> = None;
     // A CHALLENGE_MODE_END was tailed but no segment has been uploaded since:
     // the parser declines to commit tiny post-key buffers, so keep forcing the
     // push on every poll until something actually uploads.
     let mut pending_key = false;
     let mut waiting_logged = false;
+    // Last time the file actually grew. Unlike `last_data` this is never
+    // re-armed by a skipped flush, so it measures real silence.
+    let mut last_growth = Instant::now();
 
     while !cancelled(cancel) {
         let Some(path) = find_newest_log(dir, pattern).await else {
@@ -416,7 +449,13 @@ async fn tail_loop(
                     Err(e) => Err(e),
                 }
             } else if dirty && last_data.elapsed() > IDLE_THRESHOLD {
-                if encounter_open || key_open {
+                let holding = encounter_open || key_open;
+                // A hold is only honoured while the log is still being written.
+                // Past HOLD_MAX_IDLE the END is never coming (abandoned key,
+                // /reload mid-pull, client closed) — release and commit, or the
+                // run never reaches the report at all.
+                let stale = last_growth.elapsed() > HOLD_MAX_IDLE;
+                if holding && !stale {
                     // mid-pull / mid-key write lull: hold until the END arrives
                     journal.write(
                         "idle_flush_skipped",
@@ -425,10 +464,32 @@ async fn tail_loop(
                     last_data = Instant::now(); // re-arm instead of spinning
                     Ok(())
                 } else {
+                    let released_key = key_open;
+                    if holding {
+                        journal.write(
+                            "hold_released",
+                            json!({
+                                "reason": "idle",
+                                "idleSecs": last_growth.elapsed().as_secs(),
+                                "encounterOpen": encounter_open,
+                                "keyOpen": key_open,
+                                "offset": offset,
+                            }),
+                        );
+                        encounter_open = false;
+                        key_open = false;
+                        key_zone = None;
+                        key_left_at = None;
+                    }
                     progress.emit("idle", "Log idle — flushing current fight");
                     journal.write("idle_flush", json!({"offset": offset}));
                     dirty = false;
-                    uploader.upload_part(&[], true, true, cancel, progress).await.map(|_| ())
+                    // a released key run is the whole buffer, never a sliver;
+                    // don't let sliver-dropping eat it
+                    uploader
+                        .upload_part(&[], true, !released_key, cancel, progress)
+                        .await
+                        .map(|_| ())
                 }
             } else {
                 Ok(())
@@ -449,6 +510,7 @@ async fn tail_loop(
                 }
             }
             last_data = Instant::now();
+            last_growth = last_data;
             dirty = true;
             // A boss ENCOUNTER_END auto-commits as a fight, so normal push=false
             // tailing catches it. A Mythic+ CHALLENGE_MODE_END does NOT
@@ -464,11 +526,59 @@ async fn tail_loop(
                     encounter_open = false;
                 } else if l.contains("CHALLENGE_MODE_START") {
                     key_open = true;
+                    key_zone = marker_id(&key_start_re, l);
+                    key_left_at = None;
                 } else if l.contains("CHALLENGE_MODE_END") {
                     // both real completions and abandon/reset markers close it
                     key_open = false;
+                    key_zone = None;
+                    key_left_at = None;
                     key_ended = true;
+                } else if key_open && l.contains("ZONE_CHANGE") {
+                    // Only the zone-in ZONE_CHANGE carries the key's own
+                    // instance id (moving between floors is MAP_CHANGE), so a
+                    // different id means the player left the dungeon. That is
+                    // a hint, not an ending: running out to change a talent or
+                    // an item mid-run and heading back in is normal and the
+                    // key stays live. Start the clock; zoning back in stops it.
+                    let zone = marker_id(&zone_re, l);
+                    if let Some(zone) = zone {
+                        if Some(zone) == key_zone {
+                            if key_left_at.take().is_some() {
+                                journal.write("key_zone_reentered", json!({"zone": zone}));
+                            }
+                        } else if key_left_at.is_none() {
+                            key_left_at = Some(Instant::now());
+                            journal.write(
+                                "key_zone_left",
+                                json!({"zone": zone, "keyZone": key_zone}),
+                            );
+                        }
+                    }
                 }
+                // NOTE: no COMBAT_LOG_VERSION rule here. WoW re-emits that
+                // header on instance load, one line *after* every
+                // CHALLENGE_MODE_START, so treating it as "the open run is
+                // over" would chop every key at its start.
+            }
+            // Gone from the key's instance long enough that they are not
+            // coming back: commit the run. Checked here (rather than on a
+            // timer) because an abandoned key keeps the log growing — the
+            // player is off doing something else — so this is the branch that
+            // actually runs.
+            if key_open && key_left_at.is_some_and(|t| t.elapsed() > KEY_LEFT_GRACE) {
+                journal.write(
+                    "hold_released",
+                    json!({
+                        "reason": "left_instance",
+                        "awaySecs": key_left_at.map(|t| t.elapsed().as_secs()),
+                        "keyZone": key_zone,
+                    }),
+                );
+                key_open = false;
+                key_zone = None;
+                key_left_at = None;
+                key_ended = true;
             }
             if key_ended {
                 pending_key = true;
@@ -533,6 +643,12 @@ async fn tail_loop(
         journal.write("final_flush_failed", json!({"error": format!("{e:#}")}));
     }
     Ok(())
+}
+
+/// The numeric id captured by `re` from a marker line
+/// (`CHALLENGE_MODE_START,"Ruby Life Pools",2521,...`, `ZONE_CHANGE,2521,...`).
+fn marker_id(re: &Regex, line: &str) -> Option<i64> {
+    re.captures(line)?.get(1)?.as_str().parse().ok()
 }
 
 /// newest file in `dir` matching `pattern`, modified within MAX_FILE_AGE.
