@@ -289,10 +289,30 @@ async fn run_live_session(
     progress.emit("waiting", format!("Live report created: {code}"));
     *report = Some((code.clone(), url));
 
+    // "Include existing file contents" means the part of the log that hasn't
+    // been dealt with yet — not everything the file happens to still hold.
+    // Archiving is a move, but WoW keeps the active log open so the delete
+    // usually fails and the file survives; without the watermark the next
+    // include-existing run replays the whole archived night into the new
+    // report (report t1fpaLkAgKNnXmBT, 2026-08-18).
+    let watermark = if args.include_entire_file_in_report {
+        match find_newest_log(dir, pattern).await {
+            Some(path) => crate::manage::archive_watermark(app, &path),
+            None => None,
+        }
+    } else {
+        None
+    };
     if !args.include_entire_file_in_report {
         // the existing file is still parsed for actor/ability state,
         // but fights before this moment are excluded from the report
         parser.set_live_logging_start_time(start_ms).await?;
+    } else if let Some(ms) = watermark {
+        parser.set_live_logging_start_time(ms).await?;
+        progress.emit(
+            "waiting",
+            "Skipping fights already archived; including everything since.",
+        );
     }
 
     let journal = Journal::new(app, &code);
@@ -303,6 +323,7 @@ async fn run_live_session(
             "directory": args.directory,
             "region": args.region,
             "includeExisting": args.include_entire_file_in_report,
+            "watermarkMs": watermark,
             "realTime": args.enable_real_time_uploading,
             "startMs": start_ms,
         }),

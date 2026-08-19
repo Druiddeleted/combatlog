@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context as _, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager as _};
 
 const BUF: usize = 1 << 20; // 1 MiB
 
@@ -248,6 +248,9 @@ pub fn archive_logs(app: &AppHandle, args: ArchiveArgs) -> Result<ArchiveResult>
         let zip_path = unique_zip_path(&dest, stem, &mut used);
         zip_file(&src, &zip_path)
             .with_context(|| format!("archiving {}", src.display()))?;
+        // the zip is written: from here on this log's contents are dealt with,
+        // whether or not the original can be removed
+        record_archive_watermark(app, &src);
         if args.delete_originals {
             if let Err(e) = fs::remove_file(&src) {
                 // zip is already safely written; don't fail the archive over a
@@ -268,6 +271,76 @@ pub fn archive_logs(app: &AppHandle, args: ArchiveArgs) -> Result<ArchiveResult>
         None
     };
     Ok(ArchiveResult { count: done, dest_dir, delete_failed })
+}
+
+// ---- Archive watermarks ----------------------------------------------------
+
+/// Archiving a log records the moment it was archived against that log's path.
+/// A later live session started with "include existing file contents" begins
+/// the report at that moment instead of replaying the whole file.
+///
+/// This matters because the original usually survives the archive: WoW holds
+/// the active log open for the whole session, so `fs::remove_file` fails with a
+/// sharing violation and the (already-zipped) file stays put. Without a
+/// watermark the next "include existing" run re-uploads the entire night that
+/// was just archived (report t1fpaLkAgKNnXmBT, 2026-08-18).
+const WATERMARK_FILE: &str = "archive-watermarks.json";
+/// Entries older than this are dropped when the file is rewritten.
+const WATERMARK_RETAIN_MS: i64 = 30 * 24 * 3600 * 1000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Windows paths are case-insensitive; the key has to match regardless of how
+/// the folder was typed into the picker.
+fn watermark_key(src: &Path) -> String {
+    let s = src.to_string_lossy().to_string();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+fn watermark_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("[archive] watermark dir failed: {e}");
+        return None;
+    }
+    Some(dir.join(WATERMARK_FILE))
+}
+
+fn load_watermarks(app: &AppHandle) -> serde_json::Map<String, Value> {
+    watermark_path(app)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Record "this log was archived now". Never fails an archive: a broken
+/// watermark file only costs the next live session its head start.
+pub fn record_archive_watermark(app: &AppHandle, src: &Path) {
+    let Some(path) = watermark_path(app) else { return };
+    let mut map = load_watermarks(app);
+    let cutoff = now_ms() - WATERMARK_RETAIN_MS;
+    map.retain(|_, v| v.as_i64().unwrap_or(0) >= cutoff);
+    map.insert(watermark_key(src), json!(now_ms()));
+    if let Err(e) = fs::write(&path, Value::Object(map).to_string()) {
+        eprintln!("[archive] watermark write failed: {e}");
+    }
+}
+
+/// When `src` was last archived, if it was.
+pub fn archive_watermark(app: &AppHandle, src: &Path) -> Option<i64> {
+    load_watermarks(app)
+        .get(&watermark_key(src))
+        .and_then(|v| v.as_i64())
 }
 
 fn unique_zip_path(dir: &Path, stem: &str, used: &mut HashSet<PathBuf>) -> PathBuf {

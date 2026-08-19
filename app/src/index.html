@@ -1713,12 +1713,27 @@
         unlisteners.push(
           await listen("manage:done", (e) => {
             appendLog("Archived to " + (e.payload.destDir || ARCHIVE_DIR_NAME));
-            for (const f of e.payload.deleteFailed || [])
+            // Archive means move. If the original survived (WoW holds the
+            // active log open, so the delete fails) say so loudly — a silent
+            // ✓ over a log that is still sitting there is how a whole night
+            // gets re-uploaded by the next live session.
+            const failed = e.payload.deleteFailed || [];
+            for (const f of failed)
               appendLog(
                 "Could not remove original " + f + " (still in use?) — archive copy was written.",
               );
-            statusEl.textContent = "Archived";
-            archiveThisBtn.textContent = "Archived ✓";
+            if (failed.length) {
+              showError(
+                "Zipped, but the original " +
+                  failed.join(", ") +
+                  " could not be deleted — WoW still has it open. Close WoW (or turn logging off) and archive again if you want it gone.",
+              );
+              statusEl.textContent = "Archived (original still in use)";
+              archiveThisBtn.textContent = "Archived — original kept";
+            } else {
+              statusEl.textContent = "Archived";
+              archiveThisBtn.textContent = "Archived ✓";
+            }
             archiveThisBtn.disabled = true;
             cleanup();
           }),
@@ -2056,8 +2071,22 @@
                 appendLog(
                   "Could not remove original " + f + " (still in use?) — archive copy was written.",
                 );
+              if ((p.deleteFailed || []).length) {
+                showError(
+                  "Zipped, but " +
+                    p.deleteFailed.length +
+                    " original" +
+                    (p.deleteFailed.length === 1 ? "" : "s") +
+                    " could not be deleted — WoW still has " +
+                    (p.deleteFailed.length === 1 ? "it" : "them") +
+                    " open: " +
+                    p.deleteFailed.join(", "),
+                );
+              }
             }
-            statusEl.textContent = "Complete";
+            statusEl.textContent = (p.deleteFailed || []).length
+              ? "Complete (originals kept)"
+              : "Complete";
             finishManageUI();
             cleanup();
           }),
