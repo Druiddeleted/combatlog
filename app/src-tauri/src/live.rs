@@ -69,8 +69,16 @@ pub struct LiveLogArgs {
     pub region: i32,
     pub visibility: i32,
     pub guild_id: Option<i64>,
+    /// Warcraft Logs site id: "warcraft" (retail) or "forever". Older
+    /// frontends don't send it, so it defaults to retail.
+    #[serde(default = "default_live_game")]
+    pub game: String,
     pub include_entire_file_in_report: bool,
     pub enable_real_time_uploading: bool,
+}
+
+fn default_live_game() -> String {
+    "warcraft".to_string()
 }
 
 fn cancelled(rx: &watch::Receiver<bool>) -> bool {
@@ -207,7 +215,7 @@ pub async fn run_live_log(
 
     progress.emit("waiting", "Initializing session...");
     // Live logging is Warcraft-only (it tails WoWCombatLog.txt).
-    let session = wcl::WclSession::new("warcraft").await?;
+    let session = wcl::WclSession::new(&args.game).await?;
 
     progress.emit("waiting", "Logging in...");
     let login = session.login(&args.email, &args.password).await?;
@@ -284,7 +292,7 @@ async fn run_live_session(
             bundle.parser_version,
         )
         .await?;
-    let url = format!("https://www.warcraftlogs.com/reports/{code}");
+    let url = session.report_url(&code);
     let _ = app.emit("live:started", json!({"code": code, "url": url}));
     progress.emit("waiting", format!("Live report created: {code}"));
     *report = Some((code.clone(), url));

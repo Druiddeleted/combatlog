@@ -46,6 +46,9 @@ pub struct Game {
 /// Known RPGLogs sites. The first entry is the default fallback.
 pub const GAMES: &[Game] = &[
     Game { id: "warcraft", base_url: "https://www.warcraftlogs.com", parser_slug: "warcraft" },
+    // WoW Forever has its own site (own rankings, own reports); a Forever log
+    // sent to www would land on the retail site. Same desktop-client API.
+    Game { id: "forever",  base_url: "https://forever.warcraftlogs.com", parser_slug: "warcraft" },
     Game { id: "ff",       base_url: "https://www.fflogs.com",       parser_slug: "ff" },
     Game { id: "eso",      base_url: "https://www.esologs.com",      parser_slug: "eso" },
     Game { id: "swtor",    base_url: "https://www.swtorlogs.com",    parser_slug: "swtor" },

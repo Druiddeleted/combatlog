@@ -1117,6 +1117,17 @@
           ],
           defaultRegion: "2",
         },
+        // WoW Forever reports live on their own site, forever.warcraftlogs.com.
+        // Same log format and upload flow as retail, so live + manage work too.
+        forever: {
+          name: "WOW FOREVER",
+          logHint: "WoWCombatLog (_forever_\\Logs)",
+          regions: [
+            { v: "1", t: "US" },
+            { v: "2", t: "EU" },
+          ],
+          defaultRegion: "1",
+        },
         ff: {
           name: "FF14",
           logHint: "FFXIV log",
@@ -1156,7 +1167,7 @@
           defaultRegion: "1",
         },
       };
-      const GAME_ORDER = ["warcraft", "ff", "eso", "swtor", "fellowship"];
+      const GAME_ORDER = ["warcraft", "forever", "ff", "eso", "swtor", "fellowship"];
       const GAME_KEY = "wcl_game";
       let currentGame = localStorage.getItem(GAME_KEY);
       if (!GAMES[currentGame]) currentGame = "warcraft";
@@ -1406,6 +1417,8 @@
           );
           li.addEventListener("click", () => {
             closeGameMenu();
+            // Switching sites mid-session would orphan the running report.
+            if (liveRunning || manageRunning) return;
             if (id !== currentGame) applyGame(id);
           });
           gamePickerMenu.appendChild(li);
@@ -1438,6 +1451,9 @@
         const canLive = isTauri && liveSupported();
         modeSwitch.classList.toggle("visible", canLive);
         if (!canLive && (mode === "live" || mode === "manage")) setMode("upload");
+        // Retail and Forever keep their logs in different folders
+        // (_retail_\Logs vs _forever_\Logs); show this game's folder.
+        if (canLive) loadLiveSettings();
       }
 
       gamePickerBtn.addEventListener("click", (e) => {
@@ -1509,24 +1525,39 @@
         }
       }
 
+      // The log folder is remembered per game (`directories[game]`). Settings
+      // saved before Forever existed hold a single `directory`: that one was
+      // retail's, so it seeds `directories.warcraft`.
+      function readLiveSettings() {
+        try {
+          return JSON.parse(localStorage.getItem(LIVE_KEY)) || {};
+        } catch {
+          return {};
+        }
+      }
+      function liveDirFor(d, game) {
+        const dirs = d.directories || {};
+        if (game in dirs) return dirs[game];
+        return game === "warcraft" ? d.directory || null : null;
+      }
       function saveLiveSettings() {
+        const d = readLiveSettings();
+        const directories = { ...(d.directories || {}) };
+        if (!("warcraft" in directories) && d.directory)
+          directories.warcraft = d.directory;
+        directories[currentGame] = selectedDir ? selectedDir.path : null;
         localStorage.setItem(
           LIVE_KEY,
           JSON.stringify({
-            directory: selectedDir ? selectedDir.path : null,
+            directories,
             includeExisting: includeExisting.checked,
           }),
         );
       }
       function loadLiveSettings() {
-        let d;
-        try {
-          d = JSON.parse(localStorage.getItem(LIVE_KEY)) || {};
-        } catch {
-          d = {};
-        }
-        if (d.directory)
-          setSelectedDir({ path: d.directory, name: d.directory, size: 0 });
+        const d = readLiveSettings();
+        const dir = liveDirFor(d, currentGame);
+        setSelectedDir(dir ? { path: dir, name: dir, size: 0 } : null);
         if (typeof d.includeExisting === "boolean")
           includeExisting.checked = d.includeExisting;
         // "Upload only when a fight ends" is intentionally NOT restored — it
@@ -1534,9 +1565,10 @@
         // live-streamed fights, so it's an explicit per-session opt-in.
       }
 
-      // Live logging only makes sense for Warcraft (it tails WoWCombatLog.txt).
+      // Live logging only makes sense for WoW (it tails WoWCombatLog*.txt):
+      // retail and Forever.
       function liveSupported() {
-        return currentGame === "warcraft";
+        return currentGame === "warcraft" || currentGame === "forever";
       }
       function setMode(m) {
         if (liveRunning || manageRunning) return;
@@ -1910,6 +1942,7 @@
                 10,
               ),
               guildId: guildSel.value ? parseInt(guildSel.value, 10) : null,
+              game: currentGame,
               includeEntireFileInReport: includeExisting.checked,
               enableRealTimeUploading: !fightEndOnly.checked,
             },

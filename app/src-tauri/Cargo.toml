@@ -1,6 +1,6 @@
 [package]
 name = "combatlog"
-version = "0.5.12"
+version = "0.6.0"
 edition = "2021"
 description = "combatlog.dev — local WarcraftLogs uploader"
 default-run = "combatlog"

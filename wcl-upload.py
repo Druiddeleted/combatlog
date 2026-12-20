@@ -21,6 +21,8 @@ BATCH_SIZE = 100000
 # differ. The first entry is the default fallback.
 GAMES = {
     'warcraft': {'base_url': 'https://www.warcraftlogs.com', 'parser_slug': 'warcraft'},
+    # WoW Forever has its own site; same upload API and parser family as retail.
+    'forever': {'base_url': 'https://forever.warcraftlogs.com', 'parser_slug': 'warcraft'},
     'ff':       {'base_url': 'https://www.fflogs.com',       'parser_slug': 'ff'},
     'eso':      {'base_url': 'https://www.esologs.com',      'parser_slug': 'eso'},
     'swtor':    {'base_url': 'https://www.swtorlogs.com',    'parser_slug': 'swtor'},
