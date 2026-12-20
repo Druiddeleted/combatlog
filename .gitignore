@@ -4,7 +4,7 @@ __pycache__/
 
 # Rust build output
 app/src-tauri/target/
-app/src-tauri/Cargo.lock
+# Cargo.lock is committed: wreq 5.x is yanked upstream, so a fresh resolve fails.
 
 # Node sidecar and staged parser harness are fetched at build time
 app/src-tauri/binaries/
